@@ -126,21 +126,22 @@ int ffmpeg_init(int videoFormat, int width, int height, int perf_lvl, int buffer
       avcodec_free_context(&decoder_ctx);
       continue;
     }
+    break;
   }
 
-  if (decoder == NULL) {
-    printf("Couldn't find decoder\n");
+  if (decoder_ctx == NULL) {
+    printf("Couldn't open a decoder\n");
     return -1;
   }
 
   printf("Using FFmpeg decoder: %s\n", decoder->name);
 
-  dec_frames_cnt = buffer_count;
-  dec_frames = malloc(buffer_count * sizeof(AVFrame*));
+  dec_frames = calloc(buffer_count, sizeof(AVFrame*));
   if (dec_frames == NULL) {
     fprintf(stderr, "Couldn't allocate frames");
     return -1;
   }
+  dec_frames_cnt = buffer_count;
 
   for (int i = 0; i < buffer_count; i++) {
     dec_frames[i] = av_frame_alloc();
@@ -170,7 +171,11 @@ void ffmpeg_destroy(void) {
       if (dec_frames[i])
         av_frame_free(&dec_frames[i]);
     }
+    free(dec_frames);
+    dec_frames = NULL;
   }
+  decoder = NULL;
+  dec_frames_cnt = current_frame = next_frame = 0;
 }
 
 AVFrame* ffmpeg_get_frame(bool native_frame) {

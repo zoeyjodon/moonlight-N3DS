@@ -23,6 +23,8 @@
 #include "../util.h"
 
 #include <3ds.h>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <stdbool.h>
 #include <stdexcept>
@@ -36,20 +38,22 @@ static std::unique_ptr<SoftVideoDecoder> instance = nullptr;
 SoftVideoDecoder::SoftVideoDecoder(int videoFormat, int width, int height,
                                    int redrawRate, void *context, int drFlags)
     : VideoDecoderBase(width, height) {
+    if (width <= 0 || width != image_width || width % 8 ||
+        height <= 0 || height != image_height || height % 2) {
+        throw std::runtime_error("Unsupported software decoder dimensions");
+    }
+
     if (ffmpeg_init(videoFormat, width, height, 0, N3DS_BUFFER_FRAMES,
                     SLICES_PER_FRAME) < 0) {
         fprintf(stderr, "Couldn't initialize video decoding\n");
         throw std::runtime_error("Couldn't initialize video decoding\n");
     }
 
-    ensure_buf_size(&ffmpeg_buffer, &ffmpeg_buffer_size,
-                    INITIAL_DECODER_BUFFER_SIZE + AV_INPUT_BUFFER_PADDING_SIZE);
-
     if (y2rInit()) {
         fprintf(stderr, "Failed to initialize Y2R\n");
         throw std::runtime_error("Failed to initialize Y2R\n");
     }
-    Y2RU_ConversionParams y2r_parameters;
+    Y2RU_ConversionParams y2r_parameters{};
     y2r_parameters.input_format = INPUT_YUV420_INDIV_8;
     y2r_parameters.output_format = OUTPUT_RGB_16_565;
     y2r_parameters.rotation = ROTATION_NONE;
@@ -60,15 +64,15 @@ SoftVideoDecoder::SoftVideoDecoder(int videoFormat, int width, int height,
     y2r_parameters.alpha = 0xFF;
     int status = Y2RU_SetConversionParams(&y2r_parameters);
     if (status) {
-        fprintf(stderr, "Failed to set Y2RU params\n");
-        throw std::runtime_error("Failed to set Y2RU params\n");
+        y2rExit();
+        throw std::runtime_error("Failed to set Y2RU params");
     }
 
     rgb_img_buffer = (u8 *)linearAlloc(MOON_CTR_VIDEO_TEX_W *
                                        MOON_CTR_VIDEO_TEX_H * pixel_size);
     if (!rgb_img_buffer) {
-        fprintf(stderr, "Out of memory!\n");
-        throw std::runtime_error("Out of memory!\n");
+        y2rExit();
+        throw std::runtime_error("Out of memory");
     }
 }
 
@@ -76,44 +80,56 @@ SoftVideoDecoder::~SoftVideoDecoder() {
     ffmpeg_destroy();
     y2rExit();
     linearFree(rgb_img_buffer);
+    free(ffmpeg_buffer);
 }
 
-inline int SoftVideoDecoder::_write_yuv_to_framebuffer(const u8 **source,
-                                                       int width, int height,
-                                                       int px_size) {
-    Handle conversion_finish_event_handle;
+int SoftVideoDecoder::_write_yuv_to_framebuffer(const AVFrame &frame) {
+    constexpr int conversion_timeout_ms = 10;
+    const int width = image_width;
+    const int height = image_height;
+    const int chroma_width = width / 2;
+    const int px_size = pixel_size;
+    if ((frame.format != AV_PIX_FMT_YUV420P &&
+         frame.format != AV_PIX_FMT_YUVJ420P) ||
+        frame.width < width || frame.height < height ||
+        !frame.data[0] || !frame.data[1] || !frame.data[2] ||
+        frame.linesize[0] < width || frame.linesize[0] > INT16_MAX ||
+        frame.linesize[1] < chroma_width || frame.linesize[1] > INT16_MAX ||
+        frame.linesize[2] < chroma_width || frame.linesize[2] > INT16_MAX) {
+        return DR_OK;
+    }
+
+    Handle conversion_finish_event_handle = 0;
+    bool transfer_done = false;
     int status = 0;
     u64 start_ticks = svcGetSystemTick();
 
-    status = Y2RU_SetSendingY(source[0], width * height, width, 0);
+    status = Y2RU_SetSendingY(frame.data[0], width * height, width,
+                              frame.linesize[0] - width);
     if (status) {
         fprintf(stderr, "Y2RU_SetSendingY failed\n");
         goto y2ru_failed;
     }
 
-    status = Y2RU_SetSendingU(source[1], width * height / 4, width / 2, 0);
+    status = Y2RU_SetSendingU(frame.data[1], width * height / 4, chroma_width,
+                              frame.linesize[1] - chroma_width);
     if (status) {
         fprintf(stderr, "Y2RU_SetSendingU failed\n");
         goto y2ru_failed;
     }
 
-    status = Y2RU_SetSendingV(source[2], width * height / 4, width / 2, 0);
+    status = Y2RU_SetSendingV(frame.data[2], width * height / 4, chroma_width,
+                              frame.linesize[2] - chroma_width);
     if (status) {
         fprintf(stderr, "Y2RU_SetSendingV failed\n");
         goto y2ru_failed;
     }
 
     status = Y2RU_SetReceiving(
-        rgb_img_buffer, MOON_CTR_VIDEO_TEX_W * MOON_CTR_VIDEO_TEX_H * px_size,
+        rgb_img_buffer, width * height * px_size,
         width * px_size, (MOON_CTR_VIDEO_TEX_W - width) * px_size);
     if (status) {
         fprintf(stderr, "Y2RU_SetReceiving failed\n");
-        goto y2ru_failed;
-    }
-
-    status = Y2RU_StartConversion();
-    if (status) {
-        fprintf(stderr, "Y2RU_StartConversion failed\n");
         goto y2ru_failed;
     }
 
@@ -123,9 +139,27 @@ inline int SoftVideoDecoder::_write_yuv_to_framebuffer(const u8 **source,
         goto y2ru_failed;
     }
 
+    status = Y2RU_StartConversion();
+    if (status) {
+        svcCloseHandle(conversion_finish_event_handle);
+        fprintf(stderr, "Y2RU_StartConversion failed\n");
+        goto y2ru_failed;
+    }
+
     svcWaitSynchronization(conversion_finish_event_handle,
-                           10000000); // Wait up to 10ms.
+                           conversion_timeout_ms * 1000000);
     svcCloseHandle(conversion_finish_event_handle);
+
+    // The interrupt can fire before DMA completes with one-line transfers.
+    while (R_SUCCEEDED(Y2RU_IsDoneReceiving(&transfer_done)) && !transfer_done &&
+           svcGetSystemTick() - start_ticks <
+               static_cast<u64>(SYSCLOCK_ARM11) * conversion_timeout_ms / 1000) {
+        svcSleepThread(100000);
+    }
+    if (!transfer_done) {
+        Y2RU_StopConversion();
+        return DR_OK;
+    }
 
     renderer_lock.lock();
     renderer->set_perf_decode_ticks(svcGetSystemTick() - start_ticks);
@@ -135,28 +169,41 @@ inline int SoftVideoDecoder::_write_yuv_to_framebuffer(const u8 **source,
     return DR_OK;
 
 y2ru_failed:
-    return -1;
+    return DR_NEED_IDR;
 }
 
 int SoftVideoDecoder::submit_decode_unit(PDECODE_UNIT decodeUnit) {
     PLENTRY entry = decodeUnit->bufferList;
     int length = 0;
 
-    ensure_buf_size(&ffmpeg_buffer, &ffmpeg_buffer_size,
-                    decodeUnit->fullLength + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (decodeUnit->fullLength <= 0 ||
+        !ensure_buf_size(&ffmpeg_buffer, &ffmpeg_buffer_size,
+                         static_cast<size_t>(decodeUnit->fullLength) +
+                             AV_INPUT_BUFFER_PADDING_SIZE)) {
+        return DR_NEED_IDR;
+    }
 
     while (entry != NULL) {
-        memcpy(ffmpeg_buffer + length, entry->data, entry->length);
+        if (!entry->data || entry->length <= 0 ||
+            entry->length > decodeUnit->fullLength - length) {
+            return DR_NEED_IDR;
+        }
+        memcpy(static_cast<u8 *>(ffmpeg_buffer) + length, entry->data,
+               entry->length);
         length += entry->length;
         entry = entry->next;
     }
-    ffmpeg_decode((unsigned char *)ffmpeg_buffer, length);
+    if (length != decodeUnit->fullLength) {
+        return DR_NEED_IDR;
+    }
+    memset(static_cast<u8 *>(ffmpeg_buffer) + length, 0,
+           AV_INPUT_BUFFER_PADDING_SIZE);
+    if (ffmpeg_decode(static_cast<u8 *>(ffmpeg_buffer), length) < 0) {
+        return DR_NEED_IDR;
+    }
 
-    AVFrame *frame = ffmpeg_get_frame(false);
-    int status = _write_yuv_to_framebuffer(
-        (const u8 **)frame->data, image_width, image_height, pixel_size);
-
-    return status;
+    const AVFrame *frame = ffmpeg_get_frame(false);
+    return frame ? _write_yuv_to_framebuffer(*frame) : DR_OK;
 }
 
 static int soft_video_setup(int videoFormat, int width, int height,
@@ -166,6 +213,7 @@ static int soft_video_setup(int videoFormat, int width, int height,
             videoFormat, width, height, redrawRate, context, drFlags);
         return 0;
     } catch (const std::exception &e) {
+        ffmpeg_destroy();
         fprintf(stderr, "Failed to initialize N3DS soft decoder: %s\n",
                 e.what());
         return -1;

@@ -56,15 +56,16 @@ int read_file(char *path, char *output, int output_len) {
 
 bool ensure_buf_size(void **buf, size_t *buf_size, size_t required_size) {
     if (*buf_size >= required_size)
-        return false;
+        return true;
 
-    *buf_size = required_size;
-    *buf = realloc(*buf, *buf_size);
-    if (!*buf) {
-        fprintf(stderr, "Failed to allocate %zu bytes\n", *buf_size);
-        abort();
+    void *new_buf = realloc(*buf, required_size);
+    if (!new_buf) {
+        fprintf(stderr, "Failed to allocate %zu bytes\n", required_size);
+        return false;
     }
 
+    *buf = new_buf;
+    *buf_size = required_size;
     return true;
 }
 
