@@ -43,6 +43,8 @@
 #include "renderer/N3dsRenderer.hpp"
 #include <3ds/types.h>
 
+struct AVFrame;
+
 enum DecodeReturnStatus { SUCCESS, NO_FRAME_PRODUCED, ERROR };
 
 class VideoDecoderBase : public ISubscriber {
@@ -76,12 +78,10 @@ class SoftVideoDecoder : public VideoDecoderBase {
     int submit_decode_unit(PDECODE_UNIT decodeUnit);
 
   private:
-    inline int _write_yuv_to_framebuffer(const u8 **source, int width,
-                                         int height, int px_size);
+    int _write_yuv_to_framebuffer(const AVFrame &frame);
 
-  private:
-    void *ffmpeg_buffer;
-    size_t ffmpeg_buffer_size;
+    void *ffmpeg_buffer = nullptr;
+    size_t ffmpeg_buffer_size = 0;
     u8 *rgb_img_buffer;
 };
 
